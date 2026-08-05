@@ -15,6 +15,7 @@ import type { AgentAdapter } from "./types.js";
 import { claudeCodeAdapter } from "./claude-code.js";
 import { codebuddyAdapter } from "./codebuddy.js";
 import { defaultAdapter } from "./default.js";
+import { cursorAdapter } from "./cursor.js";
 
 export type { AgentAdapter, AgentKind, RequestKind } from "./types.js";
 
@@ -24,7 +25,10 @@ export function resolveAgentAdapter(agentSource: string): AgentAdapter {
       return claudeCodeAdapter;
     case "codebuddy":
       return codebuddyAdapter;
+    case "cursor":
+      return cursorAdapter;
     default:
       return defaultAdapter;
+
   }
 }

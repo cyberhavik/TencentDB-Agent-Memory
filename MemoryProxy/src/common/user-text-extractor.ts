@@ -27,3 +27,23 @@ export function extractLastUserText(content: unknown): string | null {
   }
   return null;
 }
+
+export function extractCursorUserText(content: unknown): string | null {
+  let text = "";
+  if (typeof content === "string") {
+    text = content;
+  } else if (Array.isArray(content)) {
+    const textParts = content
+      .filter((p) => p && typeof p === "object" && p.type === "text" && typeof p.text === "string")
+      .map((p) => p.text);
+    if (textParts.length === 0) return null;
+    text = textParts.join("\n");
+  } else {
+    return null;
+  }
+
+  // Strip Cursor's injected context blocks
+  text = text.replace(/<workspace>[\s\S]*?<\/workspace>/g, "");
+  text = text.replace(/<file-context>[\s\S]*?<\/file-context>/g, "");
+  return text.trim() || null;
+}
