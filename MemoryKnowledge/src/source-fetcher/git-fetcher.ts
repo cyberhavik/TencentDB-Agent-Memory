@@ -36,12 +36,23 @@ function ssrfCheckEnabledFromEnv(): boolean {
   return !(v === "off" || v === "false" || v === "0" || v === "no");
 }
 
+export interface GitSshOptions {
+  /** Absolute path to the private key file. Must be chmod 600. */
+  keyPath: string;
+  /** Path to known_hosts. Defaults to ~/.ssh/known_hosts. */
+  knownHostsPath?: string;
+}
+
 export interface GitSourceFetcherOptions {
   /**
    * 是否启用 SSRF 私网 / 环回地址黑名单校验。
    * 默认读环境变量 KNOWLEDGE_SSRF_CHECK（默认开启）；显式传入时优先于环境变量。
    */
   ssrfCheck?: boolean;
+  /** SSH credential config. Required when fetching ssh:// or git@ URLs. */
+  ssh?: GitSshOptions;
+  /** HTTPS PAT for private repos. Prefer netrc; this is a convenience fallback. */
+  httpsToken?: string;
 }
 
 export class GitSourceFetcher implements ISourceFetcher {
@@ -49,19 +60,29 @@ export class GitSourceFetcher implements ISourceFetcher {
 
   /** SSRF 私网黑名单校验开关（https-only 协议校验始终生效，不受此开关影响）。 */
   private readonly ssrfCheck: boolean;
+  private readonly opts?: GitSourceFetcherOptions;
 
   constructor(opts?: GitSourceFetcherOptions) {
     this.ssrfCheck = opts?.ssrfCheck ?? ssrfCheckEnabledFromEnv();
+    this.opts = opts;
   }
 
   validate(sourceUrl: string): void {
-    // 第一版：仅支持 public HTTPS 仓库（SSH / 私有仓库鉴权见文档 005）。
-    if (!sourceUrl.startsWith("https://")) {
+    if (sourceUrl.startsWith("git://")) {
+      throw new Error("git:// is not supported (unauthenticated plaintext). Use https:// or ssh://.");
+    }
+    const isSsh = sourceUrl.startsWith("git@") || sourceUrl.startsWith("ssh://");
+    const isHttps = sourceUrl.startsWith("https://") || sourceUrl.startsWith("http://");
+    if (!isSsh && !isHttps) {
+      throw new Error(`unsupported protocol in repo_url: ${sourceUrl}`);
+    }
+    if (isSsh && !this.opts?.ssh?.keyPath) {
       throw new Error(
-        "first version only supports public HTTPS repos; SSH/private repo support coming soon",
+        "SSH repo URL provided but no ssh.keyPath configured. " +
+        "Pass GitSourceFetcherOptions.ssh.keyPath to enable SSH support."
       );
     }
-    const host = this.extractHost(sourceUrl);
+    const host = isSsh ? this.extractSshHost(sourceUrl) : this.extractHost(sourceUrl);
     if (!host) {
       throw new Error(`invalid repo_url: cannot parse host from ${sourceUrl}`);
     }
@@ -76,7 +97,10 @@ export class GitSourceFetcher implements ISourceFetcher {
     // 浅克隆单分支。注：git clone/fetch 不会拉取远端的 .git/hooks（hooks 是本地态），
     // 所以正常仓库 clone 出来不带可执行钩子；此处不再配置 core.hooksPath
     // （加固版 git 会拒绝该配置：需 allowUnsafeHooksPath）。
-    await simpleGit().clone(sourceUrl, localPath, {
+    const env = this.buildSimpleGitEnv();
+    const opts: any = {};
+    if (env) opts.env = { ...process.env, ...env };
+    await simpleGit(opts).clone(sourceUrl, localPath, {
       "--depth": 1,
       "--branch": branch,
     });
@@ -86,7 +110,10 @@ export class GitSourceFetcher implements ISourceFetcher {
 
   async sync(sourceUrl: string, branch: string, localPath: string): Promise<FetchResult> {
     this.validate(sourceUrl);
-    const git = simpleGit(localPath);
+    const env = this.buildSimpleGitEnv();
+    const opts: any = { baseDir: localPath };
+    if (env) opts.env = { ...process.env, ...env };
+    const git = simpleGit(opts);
     await git.fetch("origin", branch, { "--depth": 1 });
     await git.reset(ResetMode.HARD, [`origin/${branch}`]);
     // Bug 修复（方案 A）：clean 排除 .codegraph/，否则会删掉 codegraph 的索引库，
@@ -97,6 +124,30 @@ export class GitSourceFetcher implements ISourceFetcher {
   }
 
   // ── 内部 helper ──
+
+  private buildSimpleGitEnv(): Record<string, string> | undefined {
+    if (!this.opts?.ssh?.keyPath) return undefined;
+    const key = this.opts.ssh.keyPath;
+    const knownHosts = this.opts.ssh.knownHostsPath ?? `${process.env.HOME}/.ssh/known_hosts`;
+    return {
+      GIT_SSH_COMMAND: [
+        "ssh",
+        `-i ${key}`,
+        `-o UserKnownHostsFile=${knownHosts}`,
+        "-o StrictHostKeyChecking=accept-new",
+        "-o BatchMode=yes",
+        "-o ConnectTimeout=15",
+      ].join(" "),
+    };
+  }
+
+  private extractSshHost(url: string): string {
+    if (url.startsWith("ssh://")) {
+      return this.extractHost(url);
+    }
+    const match = /^git@([^:]+):/.exec(url);
+    return match ? match[1] : "";
+  }
 
   private async headCommit(localPath: string): Promise<string | null> {
     try {
